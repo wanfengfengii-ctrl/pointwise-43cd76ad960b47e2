@@ -100,6 +100,84 @@ def seed(origin, take_id, sample):
     return {"edition": edition, "output": "program", "beat": 1}
 
 
+def headroom_demo():
+    """Exercise the full two-station headroom trial over real loopback services."""
+    from studio.headroom.service import serve_grant
+
+    summary = []
+    with TemporaryDirectory(prefix="radio-headroom-trial-") as directory:
+        base = Path(directory)
+        a_db, b_db, grant_path = (
+            base / "a.sqlite3", base / "b.sqlite3", base / "grant.sqlite3"
+        )
+        with station(a_db) as a, station(b_db) as b:
+            a_edition = seed(a, "mic-a", 2)["edition"]
+            b_edition = seed(b, "mic-b", 5)["edition"]
+            with running(serve_grant(str(grant_path), 0)) as grant:
+                registration = {
+                    "request_id": "pair-1",
+                    "limit": 4,
+                    "stations": {
+                        "a": {"url": a, "edition": a_edition, "offsets": [-6, 0]},
+                        "b": {"url": b, "edition": b_edition, "offsets": [-4]},
+                    },
+                }
+                status, registered = exchange(grant, "POST", "/headroom-grants", registration)
+                assert (status, registered) == (200, {"pair": "pair-1", "request_id": "pair-1"})
+                summary.append({"register": registered})
+
+                # b + 0 would allow combined 7 while a can still pick value 2.
+                add_zero = {"request_id": "add-1", "pair": "pair-1", "station": "b", "offset": 0}
+                status, rejected = exchange(grant, "POST", "/headroom-grants", add_zero)
+                assert status == 409, rejected
+                summary.append({"unsafe_addition": {"status": status, "error": rejected["error"]}})
+
+                # Station a plays its permitted offset while the grant service is offline.
+                a_play = {"edition": a_edition, "output": "program", "beat": 1, "offset": -6}
+                status, a_first = exchange(a, "POST", "/outputs", a_play)
+                assert status == 200 and a_first["value"] == -4, a_first
+                summary.append({"a_first": a_first})
+
+                # Once a's actual value is fixed at -4, b + 0 stays within the limit.
+                # The previously rejected offset is re-applied under a new request id.
+                add_zero = {"request_id": "add-2", "pair": "pair-1", "station": "b", "offset": 0}
+                status, added = exchange(grant, "POST", "/headroom-grants", add_zero)
+                assert (status, added) == (200, {"pair": "pair-1", "request_id": "add-2"}), added
+                # A further addition to the station that already played is refused.
+                status, late = exchange(
+                    grant, "POST", "/headroom-grants",
+                    {"request_id": "add-late", "pair": "pair-1", "station": "a", "offset": 1},
+                )
+                assert status == 409, late
+
+                b_play = {"edition": b_edition, "output": "program", "beat": 1, "offset": 0}
+                status, b_first = exchange(b, "POST", "/outputs", b_play)
+                assert status == 200 and b_first["value"] == 5, b_first
+                summary.append({"b_first": b_first})
+
+                status, pending_book = exchange(grant, "POST", "/books", {"pair": "pair-1"})
+                # Both stations have played, so the joint book is signed immediately.
+                assert status == 200, pending_book
+                book = pending_book
+                assert book["combined"] == 1, book
+                assert [row["station"] for row in book["receipts"]] == ["a", "b"]
+                status, read_back = exchange(grant, "GET", f"/books/{book['book']}")
+                assert status == 200 and read_back == book
+                summary.append({
+                    "joint_book": {
+                        "book": book["book"],
+                        "combined": book["combined"],
+                        "permits": [
+                            {"station": row["station"], "offset": row["offset"],
+                             "permit": row["permit"], "sources": row["take_ids"]}
+                            for row in book["receipts"]
+                        ],
+                    }
+                })
+    print("HEADROOM_DEMO " + json.dumps(summary, ensure_ascii=False))
+    return summary
+
+
 def demo():
     with TemporaryDirectory(prefix="radio-headroom-") as directory:
         a_db, b_db = (Path(directory) / name for name in ("a.sqlite3", "b.sqlite3"))
@@ -145,6 +223,7 @@ def main():
     args = parser.parse_args()
     if args.mode == "demo":
         demo()
+        headroom_demo()
         return
     with serve_local(args.db, args.port) as server:
         print(f"Listening on http://{args.host}:{server.server_port}", flush=True)

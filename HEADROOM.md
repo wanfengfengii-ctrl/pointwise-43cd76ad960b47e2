@@ -39,6 +39,25 @@
 
 装妥后即使办单服务及另一台都不可达，本台也可任选已准项首播一次。已纳入试音的首拍缺少选择或指定偏移未经本台准许时返回 `409`，不产生首执。原节目入口不能绕过试音许可。成功响应保留 README 的节目首执字段，并增加 `pair`、`station`、`offset` 及 `permit`。`permit` 为该偏移首次获准的办理号。原参重投或重开复领同一首执，选择另一偏移返回 `409`。即使不同偏移经限幅得到同一个值，也须保留实际选择和对应许可。耳返和第 1 拍以外的出拍沿原口径。
 
+### 台站侧配套接口
+
+办单服务通过下列台站本地接口办理，台站各自使用独立 SQLite 库；这些接口也可直接用于本地核对。
+
+| 方法与路径 | 请求示例 | 响应 |
+| --- | --- | --- |
+| `GET /headroom/editions/{edition}` | 无请求体 | `200`，含 `enrolled`、`pair`、`station`、`materials_ready`、`missing_inputs`、`base_value`、`take_ids`、`permits`（逐项给 `offset`、`permit`、`value`）及已产生的试音 `receipt` |
+| `POST /headroom/install` | `{"pair":"pair-1","station":"a","edition":1,"offset":-6,"permit":"pair-1"}` | `200`，回同版状态；同号同参重复安装幂等；已被另一组登记、已首播或已有普通第 1 拍节目首执时 `409` |
+
+## 办单服务
+
+办单服务使用独立数据库，重开后可凭库中记录复领已裁决响应与已签联合册，不依赖两台在线。
+
+| 方法与路径 | 请求示例 | 成功响应 |
+| --- | --- | --- |
+| `POST /headroom-grants` | 登记或增项请求体（见上） | `200`，含 `pair` 和 `request_id`；待核 `202` 含 `state: pending` |
+| `POST /books` | `{"pair":"pair-1"}` | `200`，含 `book`、`pair`、`receipts`、`combined`；只齐一台时 `202` |
+| `GET /books/{book}` | 无请求体 | `200`，返回已签联合册，两台停机也可读 |
+
 场记向办单服务发送 `POST /books`，请求体为 `{"pair":"pair-1"}`。只核到一台或证据暂不可取时返回 `202`，不签联合册。集齐该组甲乙节目第 1 拍实播首执后返回 `200`，响应含 `book`、`pair`、`receipts` 和 `combined`。`receipts` 按甲乙顺序给两份完整首执，`combined` 为两份实播值的和。普通收场请求不能给受控试音发行签出单台班册。联合册可按原登记号复领，也可沿 `GET /books/{book}` 读取相同内容，读册时两台停机也能返回已签结果。普通发行及其班册沿 README 的接口。
 
 ## 请求场景
@@ -49,6 +68,8 @@
 
 ## 运行
 
-`python3 -B check_project.py` 执行原回归。`python3 -B headroom_lab.py` 用独立环回服务、两个临时库及一次回复丢失演示普通出拍与原执复领。夹具提供 `station`、`exchange` 和 `reply_relay`，可用于试音场景。`reply_relay` 对指定方法和路径丢弃一次已收到的上游响应。
+`python3 -B check_project.py` 执行原回归及双台试音回归（`tests/test_headroom.py` 覆盖三个请求场景、待核续办、并发增项、断联首播、限幅与重开复领）。`python3 -B headroom_lab.py` 用独立环回服务、两个临时库及一次回复丢失演示普通出拍与原执复领，并继续演示完整双台试音、安全裁决与联合签册。夹具提供 `station`、`exchange` 和 `reply_relay`，可用于试音场景。`reply_relay` 对指定方法和路径丢弃一次已收到的上游响应。
+
+办单服务可单独启动：`python3 -B -m studio.headroom.service --db headroom.sqlite3 --port 8100`；台站服务仍为 `python3 -B -m studio.sources.service --db <台站库> serve --port <端口>`，三处都可用各自原库及原地址重开。
 
 `.pointwise-runtime.json` 使用版本 1 和 `api` 类型。启动入口用 `${POINTWISE_HOST}` 与 `${POINTWISE_PORT}` 接收环回地址和端口，就绪路径为 `/rooms/room-a/sources`。命令按 argv 数组给出，`setup` 为命令数组的列表。交付的 `verify` 须执行原回归并核对实际双台试音和签册，失败时以非零状态退出。`demo` 须展示实际办理结果。

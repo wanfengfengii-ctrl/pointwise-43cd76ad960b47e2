@@ -7,14 +7,24 @@ import sqlite3
 from urllib.parse import unquote, urlsplit
 
 from studio.capture.ingest import TakeConflict, ingest_take
+from studio.capture.identity import parse_beat
 from studio.capture.takes import create_take_schema
 from studio.close.book import create_book_schema
 from studio.close.readback import BookNotFound, read_book
 from studio.close.seal import EndBeatConflict, SealPending, seal_book
+from studio.headroom.trial import (
+    HeadroomConflict,
+    create_headroom_schema,
+    edition_status,
+    find_enrollment,
+    install_permit,
+    parse_install,
+    play_trial,
+)
 from studio.output.mixing import MissingInputs
-from studio.output.play import InvalidOutputType, play_output
+from studio.output.play import InvalidOutputType, OUTPUT_TYPES, play_output
 from studio.output.receipts import create_receipt_schema
-from studio.plans.editions import EditionNotFound, create_edition_schema
+from studio.plans.editions import EditionNotFound, create_edition_schema, parse_edition_id
 from studio.plans.issue import issue_edition
 from studio.sources.catalog import RoomNotFound, create_source_schema, list_room_sources
 from studio.sources.devices import SOURCE_KINDS, parse_identifier
@@ -30,6 +40,7 @@ _BUSINESS_ERRORS = {
     IssueSourceConflict: (409, 'issue_source_conflict'),
     TakeConflict: (409, 'take_conflict'),
     EndBeatConflict: (409, 'end_beat_conflict'),
+    HeadroomConflict: (409, 'headroom_conflict'),
     InvalidOutputType: (400, 'invalid_output_type'),
 }
 
@@ -59,6 +70,7 @@ def initialize_database(db: sqlite3.Connection) -> None:
         create_take_schema(db)
         create_receipt_schema(db)
         create_book_schema(db)
+        create_headroom_schema(db)
         seed_sources(db)
 
 
@@ -81,28 +93,75 @@ def _ingest(db: sqlite3.Connection, body: object) -> tuple[int, dict]:
 
 
 def _play(db: sqlite3.Connection, body: object) -> tuple[int, dict]:
-    edition, output, beat = _fields(body, 'edition', 'output', 'beat')
-    result = play_output(db, edition, output, beat)
+    if type(body) is not dict:
+        raise ValueError('request requires a JSON object')
+    keys = set(body)
+    if not keys >= {'edition', 'output', 'beat'} or keys - {'edition', 'output', 'beat', 'offset'}:
+        raise ValueError('outputs require edition, output and beat, with an optional offset')
+    edition, output, beat = body['edition'], body['output'], body['beat']
+    offset = body.get('offset')
+    if offset is not None:
+        if type(offset) is not int:
+            raise ValueError('offset must be an integer')
+        if output != 'program' or beat != 1:
+            raise ValueError('offset is only allowed for the program output on beat 1')
+    if not isinstance(output, str) or output not in OUTPUT_TYPES:
+        raise InvalidOutputType('output must be program or monitor')
+    edition_id = parse_edition_id(edition)
+    beat_id = parse_beat(beat)
+    enrollment = find_enrollment(db, edition_id)
+    if enrollment is not None and output == 'program' and beat_id == 1:
+        if offset is None:
+            raise HeadroomConflict(
+                'the beat-1 program output of this edition requires a permitted offset'
+            )
+        result = play_trial(db, edition_id, offset)
+        if isinstance(result, MissingInputs):
+            return 202, {
+                'state': 'pending', 'edition': edition_id, 'output': output,
+                'beat': beat_id, 'missing_inputs': list(result.inputs),
+            }
+        return 200, result
+    if offset is not None:
+        raise HeadroomConflict('offset is only valid for an enrolled beat-1 program output')
+    result = play_output(db, edition_id, output, beat_id)
     if isinstance(result, MissingInputs):
         return 202, {
-            'state': 'pending', 'edition': edition, 'output': output,
-            'beat': beat, 'missing_inputs': list(result.inputs),
+            'state': 'pending', 'edition': edition_id, 'output': output,
+            'beat': beat_id, 'missing_inputs': list(result.inputs),
         }
     return 200, result.to_payload()
 
 
 def _seal(db: sqlite3.Connection, body: object) -> tuple[int, dict]:
     edition, end_beat = _fields(body, 'edition', 'end_beat')
-    result = seal_book(db, edition, end_beat)
+    edition_id = parse_edition_id(edition)
+    if find_enrollment(db, edition_id) is not None:
+        raise HeadroomConflict(
+            'a headroom controlled edition cannot be closed through the station book entrance'
+        )
+    result = seal_book(db, edition_id, end_beat)
     if isinstance(result, SealPending):
         return 202, {
-            'state': 'pending', 'edition': edition, 'end_beat': end_beat,
+            'state': 'pending', 'edition': edition_id, 'end_beat': end_beat,
             'missing_beat': result.missing_beat,
         }
     return 200, result.to_payload()
 
 
-_POST_ROUTES = {'/editions': _issue, '/takes': _ingest, '/outputs': _play, '/books': _seal}
+def _install(db: sqlite3.Connection, body: object) -> tuple[int, dict]:
+    pair, station, edition, offset, permit = parse_install(body)
+    status = install_permit(db, pair, station, edition, offset, permit)
+    return 200, status
+
+
+_POST_ROUTES = {
+    '/editions': _issue,
+    '/takes': _ingest,
+    '/outputs': _play,
+    '/books': _seal,
+    '/headroom/install': _install,
+}
 
 
 def _get(db: sqlite3.Connection, path: str) -> tuple[int, dict]:
@@ -122,6 +181,10 @@ def _get(db: sqlite3.Connection, path: str) -> tuple[int, dict]:
             if not segment.isascii() or not segment.isdecimal() or int(segment) < 1:
                 raise ValueError('book must be a positive integer')
             return 200, read_book(db, int(segment)).to_payload()
+        case ['', 'headroom', 'editions', segment]:
+            if not segment.isascii() or not segment.isdecimal() or int(segment) < 1:
+                raise ValueError('edition must be a positive integer')
+            return 200, edition_status(db, int(segment))
         case _:
             return _error(404, 'route_not_found', 'unknown route')
 
